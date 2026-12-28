@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/gupta-akshay/postgres-mcp/internal/db"
 	"github.com/gupta-akshay/postgres-mcp/internal/dbtest"
 )
 
@@ -157,7 +158,7 @@ func TestGetQueryCostWithIndexes_HypopgCreateError(t *testing.T) {
 func TestRunExplain_AnalyzeBlockedInRestrictedMode(t *testing.T) {
 	mock := dbtest.NewMock().SetRestricted(true)
 
-	_, err := runExplain(context.Background(), mock, "DELETE FROM t WHERE id = 1", true, false)
+	_, err := runExplain(context.Background(), mock, "DELETE FROM t WHERE id = 1", true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "restricted")
 }
@@ -165,7 +166,7 @@ func TestRunExplain_AnalyzeBlockedInRestrictedMode(t *testing.T) {
 func TestRunExplain_AnalyzeAllowedWhenUnrestricted(t *testing.T) {
 	mock := dbtest.NewMock().AddInternalQuery(explainRow(analyzeExplainJSON), nil)
 
-	res, err := runExplain(context.Background(), mock, "SELECT 1", true, false)
+	res, err := runExplain(context.Background(), mock, "SELECT 1", true)
 	require.NoError(t, err)
 	assert.InDelta(t, 0.01, res.TotalCost, 0.001)
 }
@@ -174,7 +175,7 @@ func TestRunExplain_InvalidJSON(t *testing.T) {
 	mock := dbtest.NewMock().AddInternalQuery(
 		[]map[string]any{{"QUERY PLAN": "not json"}}, nil)
 
-	_, err := runExplain(context.Background(), mock, "SELECT 1", false, false)
+	_, err := runExplain(context.Background(), mock, "SELECT 1", false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "parse explain JSON")
 }
@@ -183,7 +184,7 @@ func TestRunExplain_EmptyPlanArray(t *testing.T) {
 	mock := dbtest.NewMock().AddInternalQuery(
 		[]map[string]any{{"QUERY PLAN": "[]"}}, nil)
 
-	_, err := runExplain(context.Background(), mock, "SELECT 1", false, false)
+	_, err := runExplain(context.Background(), mock, "SELECT 1", false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "empty EXPLAIN output")
 }
@@ -194,7 +195,7 @@ func TestRunExplain_NoPlanNodeCostField(t *testing.T) {
 	mock := dbtest.NewMock().AddInternalQuery(
 		[]map[string]any{{"QUERY PLAN": json}}, nil)
 
-	res, err := runExplain(context.Background(), mock, "SELECT 1", false, false)
+	res, err := runExplain(context.Background(), mock, "SELECT 1", false)
 	require.NoError(t, err)
 	assert.Equal(t, 0.0, res.TotalCost)
 }
@@ -217,14 +218,62 @@ func TestExplainQuery_HypoIndexError(t *testing.T) {
 	assert.Contains(t, err.Error(), "explain with hypothetical indexes")
 }
 
-// TestRunExplain_GenericPlan covers the generic=true branch (GENERIC_PLAN option).
-func TestRunExplain_GenericPlan(t *testing.T) {
-	mock := dbtest.NewMock().AddInternalQuery(
-		[]map[string]any{{"QUERY PLAN": simpleExplainJSON}}, nil)
+// sqlRecorder keeps every statement so a test can check what was sent.
+type sqlRecorder struct {
+	*dbtest.MockQuerier
+	sql []string
+}
 
-	res, err := runExplain(context.Background(), mock, "SELECT $1", false, true)
-	require.NoError(t, err)
-	assert.InDelta(t, 0.01, res.TotalCost, 0.001)
+func (r *sqlRecorder) InternalQuery(ctx context.Context, sql string, args ...any) ([]map[string]any, error) {
+	r.sql = append(r.sql, sql)
+	return r.MockQuerier.InternalQuery(ctx, sql, args...)
+}
+
+func (r *sqlRecorder) WithConn(ctx context.Context, fn func(context.Context, db.Querier) error) error {
+	return fn(ctx, r)
+}
+
+// Queries from pg_stat_statements hold $1 in place of constants.
+func TestRunExplain_Placeholders(t *testing.T) {
+	const query = "SELECT * FROM t WHERE id = $1"
+	boom := errors.New("boom")
+
+	for failAt := range 5 { // 4: every statement succeeds
+		rec := &sqlRecorder{MockQuerier: dbtest.NewMock()}
+		for step := range 4 {
+			var rows []map[string]any
+			switch step {
+			case 2:
+				rows = []map[string]any{{"args": "(NULL)"}}
+			case 3:
+				rows = explainRow(simpleExplainJSON)
+			}
+			if step == failAt {
+				rec.AddInternalQuery(nil, boom)
+				break
+			}
+			rec.AddInternalQuery(rows, nil)
+		}
+
+		res, err := runExplain(context.Background(), rec, query, false)
+		if failAt < 4 {
+			require.ErrorIs(t, err, boom)
+		} else {
+			require.NoError(t, err)
+			assert.InDelta(t, 0.01, res.TotalCost, 0.001)
+			assert.Equal(t, "EXPLAIN (FORMAT JSON, COSTS true) EXECUTE postgres_mcp_plan(NULL)", rec.sql[3])
+		}
+		assert.Equal(t, "PREPARE postgres_mcp_plan AS "+query, rec.sql[0])
+		if failAt > 0 { // whatever fails later, the pooled connection is left clean
+			assert.Equal(t, []string{"RESET plan_cache_mode", "DEALLOCATE postgres_mcp_plan"}, rec.sql[len(rec.sql)-2:])
+		}
+	}
+
+	// ANALYZE runs the query, so it needs real values and PostgreSQL's own error.
+	rec := &sqlRecorder{MockQuerier: dbtest.NewMock().AddInternalQuery(nil, boom)}
+	_, err := runExplain(context.Background(), rec, query, true)
+	require.ErrorIs(t, err, boom)
+	assert.Len(t, rec.sql, 1)
 }
 
 // TestExplainQuery_ImprovementZeroBaseCost covers the basePlan.TotalCost == 0 branch.

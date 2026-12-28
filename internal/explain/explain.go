@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/gupta-akshay/postgres-mcp/internal/db"
@@ -41,7 +42,7 @@ func ExplainQuery(
 	analyze bool,
 	hypotheticalIndexes []HypotheticalIndex,
 ) (*ExplainResult, error) {
-	basePlan, err := runExplain(ctx, d, query, analyze, false)
+	basePlan, err := runExplain(ctx, d, query, analyze)
 	if err != nil {
 		return nil, fmt.Errorf("explain query: %w", err)
 	}
@@ -66,7 +67,7 @@ func ExplainQuery(
 	}
 
 	hypoPlan, err := withHypotheticalIndexes(ctx, d, defs, func(q db.Querier) (*PlanResult, error) {
-		return runExplain(ctx, q, query, false, false)
+		return runExplain(ctx, q, query, false)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("explain with hypothetical indexes: %w", err)
@@ -80,10 +81,15 @@ func ExplainQuery(
 	return result, nil
 }
 
+// GetPlan returns the estimated plan for query without executing it.
+func GetPlan(ctx context.Context, d db.Querier, query string) (*PlanResult, error) {
+	return runExplain(ctx, d, query, false)
+}
+
 // GetQueryCost returns the planner's estimated total cost for query (using
 // hypothetical indexes if provided). Used internally by the DTA algorithm.
 func GetQueryCost(ctx context.Context, d db.Querier, query string) (float64, error) {
-	plan, err := runExplain(ctx, d, query, false, false)
+	plan, err := GetPlan(ctx, d, query)
 	if err != nil {
 		return 0, err
 	}
@@ -96,7 +102,7 @@ func GetQueryCostWithIndexes(ctx context.Context, d db.Querier, query string, in
 	var planErr error
 
 	_, err := withHypotheticalIndexes(ctx, d, indexDefs, func(q db.Querier) (*PlanResult, error) {
-		plan, err := runExplain(ctx, q, query, false, false)
+		plan, err := runExplain(ctx, q, query, false)
 		if plan != nil {
 			cost = plan.TotalCost
 		}
@@ -111,7 +117,41 @@ func GetQueryCostWithIndexes(ctx context.Context, d db.Querier, query string, in
 
 // ─── internal helpers ────────────────────────────────────────────────────────
 
-func runExplain(ctx context.Context, d db.Querier, query string, analyze, generic bool) (*PlanResult, error) {
+// paramPattern finds the $1 placeholders that pg_stat_statements puts in place
+// of constants. A plain EXPLAIN rejects them.
+var paramPattern = regexp.MustCompile(`\$\d`)
+
+// explainGeneric plans a query whose parameter values are unknown.
+// EXPLAIN (GENERIC_PLAN) needs PostgreSQL 16, and pgx insists on binding values
+// to it; the planner then folds those NULLs into a plan that reads no rows.
+func explainGeneric(ctx context.Context, d db.Querier, opts, query string) (rows []map[string]any, err error) {
+	err = d.WithConn(ctx, func(ctx context.Context, q db.Querier) error {
+		if _, err := q.InternalQuery(ctx, "PREPARE postgres_mcp_plan AS "+query); err != nil {
+			return err
+		}
+		// The connection returns to the pool, so clean up even after a timeout.
+		cleanup := context.WithoutCancel(ctx)
+		defer q.InternalQuery(cleanup, "DEALLOCATE postgres_mcp_plan") //nolint:errcheck
+		defer q.InternalQuery(cleanup, "RESET plan_cache_mode")        //nolint:errcheck
+		if _, err := q.InternalQuery(ctx, "SET plan_cache_mode = force_generic_plan"); err != nil {
+			return err
+		}
+		params, err := q.InternalQuery(ctx, `SELECT '(' || string_agg('NULL', ', ') || ')' AS args
+			FROM pg_prepared_statements, unnest(parameter_types) WHERE name = 'postgres_mcp_plan'`)
+		if err != nil {
+			return err
+		}
+		args := ""
+		if len(params) > 0 && params[0]["args"] != nil {
+			args = db.ToString(params[0]["args"])
+		}
+		rows, err = q.InternalQuery(ctx, fmt.Sprintf("EXPLAIN (%s) EXECUTE postgres_mcp_plan%s", opts, args))
+		return err
+	})
+	return rows, err
+}
+
+func runExplain(ctx context.Context, d db.Querier, query string, analyze bool) (*PlanResult, error) {
 	// EXPLAIN ANALYZE actually executes the query; block it in restricted mode to
 	// prevent write side-effects from slipping through via EXPLAIN.
 	if analyze && d.IsRestricted() {
@@ -122,12 +162,14 @@ func runExplain(ctx context.Context, d db.Querier, query string, analyze, generi
 	if analyze {
 		opts = append(opts, "ANALYZE true", "BUFFERS true")
 	}
-	if generic {
-		opts = append(opts, "GENERIC_PLAN true")
-	}
 
-	explainSQL := fmt.Sprintf("EXPLAIN (%s) %s", strings.Join(opts, ", "), query)
-	rows, err := d.InternalQuery(ctx, explainSQL)
+	var rows []map[string]any
+	var err error
+	if !analyze && paramPattern.MatchString(query) {
+		rows, err = explainGeneric(ctx, d, strings.Join(opts, ", "), query)
+	} else {
+		rows, err = d.InternalQuery(ctx, fmt.Sprintf("EXPLAIN (%s) %s", strings.Join(opts, ", "), query))
+	}
 	if err != nil {
 		return nil, err
 	}

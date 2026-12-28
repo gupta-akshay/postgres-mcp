@@ -130,7 +130,7 @@ func TestAnalyzeWorkload_WithWorkload(t *testing.T) {
 	mock.AddInternalQuery(dbtest.ExtensionInstalled("1.0"), nil)  // hypopg
 	// workload query: one query row (empty string filtered out)
 	mock.AddInternalQuery([]map[string]any{
-		{"query": "SELECT * FROM orders WHERE status = $1"},
+		{"query": "SELECT * FROM orders WHERE status = 'paid'"},
 		{"query": ""}, // empty string — should be skipped
 	}, nil)
 
@@ -146,14 +146,6 @@ func TestAnalyzeWorkload_WithWorkload(t *testing.T) {
 	mock.AddInternalQuery([]map[string]any{{"indexrelid": float64(1)}}, nil) // hypopg_create
 	mock.AddInternalQuery([]map[string]any{explainRow(100.0)}, nil)          // EXPLAIN (same)
 	mock.AddInternalQuery(nil, nil)                                          // hypopg_reset
-	// estimateIndexSizeMB
-	mock.AddInternalQuery([]map[string]any{{"indexrelid": float64(1)}}, nil)
-	mock.AddInternalQuery([]map[string]any{{"sz": float64(1024 * 1024)}}, nil)
-	mock.AddInternalQuery(nil, nil) // reset
-	// totalCostWith (check improvement threshold)
-	mock.AddInternalQuery([]map[string]any{{"indexrelid": float64(1)}}, nil) // hypopg_create
-	mock.AddInternalQuery([]map[string]any{explainRow(100.0)}, nil)          // explain
-	mock.AddInternalQuery(nil, nil)                                          // reset
 
 	cfg := DefaultDTAConfig()
 	cfg.MinImprovementPct = 50.0 // high threshold: no improvement → no recs
@@ -193,6 +185,7 @@ func TestRunDTA_AllQueriesUnexplainable(t *testing.T) {
 	result, err := runDTA(ctx, mock, []string{"BAD SQL"}, DefaultDTAConfig())
 	require.NoError(t, err)
 	require.NotNil(t, result)
+	assert.Equal(t, 1, result.Summary.SkippedQueries)
 }
 
 func TestRunDTA_NoImprovingIndex(t *testing.T) {
@@ -224,20 +217,10 @@ func TestRunDTA_NoImprovingIndex(t *testing.T) {
 	// hypopg_reset
 	mock.AddInternalQuery(nil, nil)
 
-	// estimateIndexSizeMB: hypopg_create_index
-	mock.AddInternalQuery([]map[string]any{{"indexrelid": float64(123)}}, nil)
-	// hypopg_relation_size
-	mock.AddInternalQuery([]map[string]any{{"sz": float64(1024 * 1024)}}, nil)
-	// hypopg_reset
-	mock.AddInternalQuery(nil, nil)
-
-	// totalCostWith (after best): computeCosts → InternalQuery
-	mock.AddInternalQuery([]map[string]any{explainRow(cost)}, nil)
-
 	cfg := DefaultDTAConfig()
 	cfg.MinImprovementPct = 5.0 // require 5% improvement
 
-	result, err := runDTA(ctx, mock, []string{"SELECT * FROM users WHERE status = $1"}, cfg)
+	result, err := runDTA(ctx, mock, []string{"SELECT * FROM users WHERE status = 'x'"}, cfg)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	// No improvement means no recommendations
@@ -252,7 +235,7 @@ func TestGenerateCandidates_WithExplainOutput(t *testing.T) {
 		explainRowWithRelation("public", "orders", "(status = $1)", 50.0),
 	}, nil)
 
-	cands := generateCandidates(ctx, mock, []string{"SELECT * FROM orders WHERE status = $1"}, 2)
+	cands := generateCandidates(ctx, mock, []string{"SELECT * FROM orders WHERE status = 'x'"}, 2)
 	assert.NotEmpty(t, cands)
 	// Should have at least one candidate for the "status" column
 	var found bool
@@ -309,10 +292,28 @@ func TestExtractPlanInfo_LowercaseKey(t *testing.T) {
 	assert.NotEmpty(t, result)
 }
 
+// A join can credit a column to the wrong table. PostgreSQL refuses to build
+// that index, and the missing cost must not read as a cost of zero.
+func TestRunDTA_RejectsUnbuildableIndex(t *testing.T) {
+	mock := dbtest.NewMock()
+	mock.AddInternalQuery([]map[string]any{explainRow(100.0)}, nil) // filterExplainable
+	mock.AddInternalQuery([]map[string]any{explainRow(100.0)}, nil) // baseline
+	mock.AddInternalQuery([]map[string]any{
+		explainRowWithRelation("public", "users", "(user_id = 1)", 100.0),
+	}, nil) // generateCandidates
+	mock.AddInternalQuery(nil, nil) // filterExistingIndexes
+	mock.AddInternalQuery(nil, errors.New(`column "user_id" does not exist`))
+
+	result, err := runDTA(ctx, mock, []string{"SELECT 1"}, DefaultDTAConfig())
+	require.NoError(t, err)
+	assert.Empty(t, result.Recommendations)
+	assert.InDelta(t, 100.0, result.Summary.NewCost, 0.001)
+}
+
 func TestRunDTA_BudgetExceeded(t *testing.T) {
 	// Scenario: one query, one candidate with huge size exceeding budget.
 	// Flow: filterExplainable → baseline → generateCandidates → filterExisting →
-	//       findBest (improvement is big) → totalCostWith → budget check → BREAK
+	//       findBest (improvement is big) → budget check → BREAK
 	mock := dbtest.NewMock()
 	cost := 100.0
 
@@ -339,15 +340,13 @@ func TestRunDTA_BudgetExceeded(t *testing.T) {
 	mock.AddInternalQuery([]map[string]any{{"sz": float64(100 * 1024 * 1024)}}, nil)
 	//     hypopg_reset
 	mock.AddInternalQuery(nil, nil)
-	// 6. totalCostWith(selected=[]) → computeCosts(no defs) → GetQueryCost → EXPLAIN
-	mock.AddInternalQuery([]map[string]any{explainRow(cost)}, nil)
 	// → improvement ≈ 99%, passes threshold → reaches budget check → BREAK
 
 	cfg := DefaultDTAConfig()
 	cfg.MinImprovementPct = 0.1 // very low threshold so we reach budget check
 	cfg.BudgetMB = 0.001        // 1 KB budget — 100 MB index exceeds it
 
-	result, err := runDTA(ctx, mock, []string{"SELECT * FROM t WHERE col = $1"}, cfg)
+	result, err := runDTA(ctx, mock, []string{"SELECT * FROM t WHERE col = 'x'"}, cfg)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	// Budget exceeded before selecting any index → no recommendations
@@ -381,17 +380,15 @@ func TestRunDTA_SelectsIndex(t *testing.T) {
 	mock.AddInternalQuery([]map[string]any{{"indexrelid": float64(2)}}, nil)
 	mock.AddInternalQuery([]map[string]any{{"sz": float64(1024 * 1024)}}, nil)
 	mock.AddInternalQuery(nil, nil)
-	// 6. totalCostWith(selected=[])
-	mock.AddInternalQuery([]map[string]any{explainRow(baseCost)}, nil)
 	// → improvement = (100 - 10) / 100 = 90% → passes
 	// → budget: -1 (unlimited) → no check
 	// → selects candidate → candidates becomes empty → loop exits
 
-	// 7. buildResult: computeCosts(with selected) → withHypotheticalIndexes
+	// 6. buildResult: computeCosts(with selected) → withHypotheticalIndexes
 	mock.AddInternalQuery([]map[string]any{{"indexrelid": float64(3)}}, nil) // create
 	mock.AddInternalQuery([]map[string]any{explainRow(afterCost)}, nil)      // EXPLAIN
 	mock.AddInternalQuery(nil, nil)                                          // reset
-	// 8. buildResult: estimateIndexSizeMB for recommendation
+	// 7. buildResult: estimateIndexSizeMB for recommendation
 	mock.AddInternalQuery([]map[string]any{{"indexrelid": float64(4)}}, nil)
 	mock.AddInternalQuery([]map[string]any{{"sz": float64(1024 * 1024)}}, nil)
 	mock.AddInternalQuery(nil, nil)
@@ -400,7 +397,7 @@ func TestRunDTA_SelectsIndex(t *testing.T) {
 	cfg.MinImprovementPct = 5.0 // 90% improvement >> 5% threshold
 	cfg.BudgetMB = -1           // unlimited
 
-	result, err := runDTA(ctx, mock, []string{"SELECT * FROM orders WHERE status = $1"}, cfg)
+	result, err := runDTA(ctx, mock, []string{"SELECT * FROM orders WHERE status = 'x'"}, cfg)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.Len(t, result.Recommendations, 1)
@@ -500,7 +497,7 @@ func TestBuildResult_NoSelected(t *testing.T) {
 func TestBuildResult_WithSelected(t *testing.T) {
 	mock := dbtest.NewMock()
 
-	query := "SELECT * FROM orders WHERE status = $1"
+	query := "SELECT * FROM orders WHERE status = 'x'"
 	sel := []candidate{
 		{
 			def:       IndexDefinition{Schema: "public", Table: "orders", Columns: []string{"status"}, Type: "btree"},

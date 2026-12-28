@@ -63,6 +63,8 @@ type Summary struct {
 	NewCost             float64 `json:"new_cost"`
 	ImprovementFactor   float64 `json:"improvement_factor"`
 	TotalIndexSizeMB    float64 `json:"total_index_size_mb"`
+	// SkippedQueries counts statements PostgreSQL could not EXPLAIN, such as DDL.
+	SkippedQueries int `json:"skipped_queries,omitempty"`
 }
 
 // QueryImpact shows the per-query effect of the recommended indexes.

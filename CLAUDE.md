@@ -78,7 +78,7 @@ Unit tests use `internal/dbtest.MockQuerier`, which queues FIFO responses via `A
 1. `filterExplainable` — drop queries where EXPLAIN fails.
 2. `generateCandidates` — parse EXPLAIN JSON, walk `walkPlanNode`, extract columns from filter/join/hash/sort predicates via regex, build multi-column combinations up to `MaxIndexWidth`.
 3. `filterExistingIndexes` — heuristic substring match against `pg_stat_user_indexes`.
-4. Greedy loop — score candidates with HypoPG; objective is `log(cost) + ParetoAlpha * log(size_mb)`; always call `hypopg_reset()` after each hypothetical run.
+4. Greedy loop — cost candidates with HypoPG; drop any that cannot be built or save less than `MinImprovementPct`, then score the rest by `log(cost) + ParetoAlpha * log(size_mb)`; always call `hypopg_reset()` after each hypothetical run.
 
 `AnalyzeWorkload` requires both `pg_stat_statements` and HypoPG. `AnalyzeQueries` only requires HypoPG.
 
