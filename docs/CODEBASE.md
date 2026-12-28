@@ -170,7 +170,7 @@ All health SQL goes through **`InternalQuery`** so it is not subject to read-onl
 
 **`AnalyzeWorkload`** requires both **`pg_stat_statements`** and **HypoPG**; **`AnalyzeQueries`** only requires HypoPG.
 
-Workload query text is loaded with **`InternalQuery`** (and excludes the postgres-mcp comment). Server tool **`analyze_query_indexes`** caps the list at 20 queries.
+Workload query text is loaded with **`InternalQuery`** (and excludes the postgres-mcp comment). It holds `$1` in place of constants, so `explain` plans it through `PREPARE` with a forced generic plan (PostgreSQL 12+). `EXPLAIN (GENERIC_PLAN)` is not used: pgx binds NULLs to it, and the planner then returns a plan that reads nothing. Statements that still cannot be planned are counted in `skipped_queries`. Server tool **`analyze_query_indexes`** caps the list at 20 queries.
 
 ## Testing
 

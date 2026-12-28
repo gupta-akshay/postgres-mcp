@@ -2,8 +2,10 @@ package db
 
 import (
 	"context"
+	"math/big"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -114,6 +116,8 @@ func TestToFloat64(t *testing.T) {
 		{float32(1.5), 1.5},
 		{float64(2.5), 2.5},
 		{"3.14", 3.14},
+		{uint32(16384), 16384},
+		{pgtype.Numeric{Int: big.NewInt(147613), Exp: -2, Valid: true}, 1476.13},
 	}
 	for _, tc := range cases {
 		got, err := ToFloat64(tc.in)

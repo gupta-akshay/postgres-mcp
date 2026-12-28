@@ -34,6 +34,28 @@ func TestGetTopQueries_Integration(t *testing.T) {
 	}
 }
 
+// PostgreSQL returns the rounded times as numeric, which mocks do not reproduce.
+func TestGetTopQueries_ReportsTimes_Integration(t *testing.T) {
+	d := integrationDB(t)
+	ctx := context.Background()
+	if err := db.RequireExtension(ctx, d, "pg_stat_statements"); err != nil {
+		t.Skip(err)
+	}
+	_, err := d.QueryRows(ctx, "SELECT pg_sleep(0.05)")
+	require.NoError(t, err)
+
+	stats, err := GetTopQueries(ctx, d, MethodMeanTime, 1000)
+	require.NoError(t, err)
+	for _, s := range stats {
+		if s.Query == "SELECT pg_sleep($1)" {
+			assert.GreaterOrEqual(t, s.MeanExecTimeMS, 50.0)
+			assert.GreaterOrEqual(t, s.TotalExecTimeMS, 50.0)
+			return
+		}
+	}
+	t.Fatal("pg_sleep is missing from the top queries")
+}
+
 func TestGetTopQueries_InvalidMethod_Integration(t *testing.T) {
 	d := integrationDB(t)
 	ctx := context.Background()

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -353,6 +354,11 @@ func ToFloat64(v any) (float64, error) {
 		return float64(t), nil
 	case float64:
 		return t, nil
+	case uint32: // oid
+		return float64(t), nil
+	case pgtype.Numeric:
+		f, err := t.Float64Value()
+		return f.Float64, err
 	case string:
 		var f float64
 		_, err := fmt.Sscan(t, &f)

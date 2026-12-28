@@ -2,7 +2,6 @@ package index
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -80,9 +79,10 @@ func runDTA(ctx context.Context, d db.Querier, queries []string, cfg DTAConfig) 
 
 	// 1. Filter to queries we can EXPLAIN without errors
 	explainable := filterExplainable(ctx, d, queries)
+	skipped := len(queries) - len(explainable)
 	if len(explainable) == 0 {
 		return &AnalysisResult{
-			Summary: Summary{},
+			Summary: Summary{SkippedQueries: skipped},
 		}, nil
 	}
 
@@ -99,14 +99,11 @@ func runDTA(ctx context.Context, d db.Querier, queries []string, cfg DTAConfig) 
 	deadline := time.Now().Add(time.Duration(cfg.TimeLimitSeconds * float64(time.Second)))
 	var selected []candidate
 	var totalSizeMB float64
+	currentCost := totalBase
 
 	for len(candidates) > 0 && time.Now().Before(deadline) {
-		best, bestCost, bestSizeMB := findBest(ctx, d, explainable, selected, candidates, baseCosts, cfg)
-
-		// Check minimum improvement
-		currentCost := totalCostWith(ctx, d, explainable, selected)
-		improvement := (currentCost - bestCost) / max64(currentCost, 1)
-		if improvement < cfg.MinImprovementPct/100 {
+		best, bestCost, bestSizeMB := findBest(ctx, d, explainable, selected, candidates, baseCosts, currentCost, cfg)
+		if best == nil {
 			break
 		}
 
@@ -117,13 +114,19 @@ func runDTA(ctx context.Context, d db.Querier, queries []string, cfg DTAConfig) 
 
 		selected = append(selected, *best)
 		totalSizeMB += bestSizeMB
+		currentCost = bestCost
 
 		// Remove the selected candidate and any that are subsets of it
 		candidates = removeSelected(candidates, *best)
 	}
 
 	// 5. Build result
-	return buildResult(ctx, d, explainable, selected, baseCosts, totalBase)
+	result, err := buildResult(ctx, d, explainable, selected, baseCosts, totalBase)
+	if err != nil {
+		return nil, err
+	}
+	result.Summary.SkippedQueries = skipped
+	return result, nil
 }
 
 // ─── candidate generation ────────────────────────────────────────────────────
@@ -149,6 +152,11 @@ func generateCandidates(ctx context.Context, d db.Querier, queries []string, max
 		schema, table := "", tableKey
 		if len(parts) == 2 {
 			schema, table = parts[0], parts[1]
+		}
+		// shortcut: plans carry no schema, so this also skips a user table named
+		// pg_*. PostgreSQL does not allow new indexes on system catalogs.
+		if strings.HasPrefix(table, "pg_") {
+			continue
 		}
 
 		// Deduplicate columns
@@ -179,25 +187,11 @@ func generateCandidates(ctx context.Context, d db.Querier, queries []string, max
 func extractPlanInfo(ctx context.Context, d db.Querier, query string) map[string][]string {
 	result := make(map[string][]string)
 
-	rows, err := d.InternalQuery(ctx, "EXPLAIN (FORMAT JSON, COSTS true) "+query)
+	plan, err := explain.GetPlan(ctx, d, query)
 	if err != nil {
 		return result
 	}
-	if len(rows) == 0 {
-		return result
-	}
-
-	raw := db.ToString(rows[0]["QUERY PLAN"])
-	if raw == "" {
-		raw = db.ToString(rows[0]["query plan"])
-	}
-
-	var plans []map[string]any
-	if err := json.Unmarshal([]byte(raw), &plans); err != nil || len(plans) == 0 {
-		return result
-	}
-
-	if planNode, ok := plans[0]["Plan"].(map[string]any); ok {
+	if planNode, ok := plan.Plan.(map[string]any); ok {
 		walkPlanNode(planNode, result, "")
 	}
 	return result
@@ -352,12 +346,6 @@ func sumCosts(costs map[string]float64) float64 {
 	return total
 }
 
-func totalCostWith(ctx context.Context, d db.Querier, queries []string, sel []candidate) float64 {
-	defs := collectDefs(sel)
-	costs := computeCosts(ctx, d, queries, defs)
-	return sumCosts(costs)
-}
-
 func collectDefs(sel []candidate) []string {
 	defs := make([]string, len(sel))
 	for i, c := range sel {
@@ -367,7 +355,8 @@ func collectDefs(sel []candidate) []string {
 }
 
 // findBest tests each remaining candidate (combined with already-selected indexes)
-// and returns the one with the best objective score.
+// and returns the one with the best objective score, or nil if none improves
+// currentCost by at least MinImprovementPct.
 func findBest(
 	ctx context.Context,
 	d db.Querier,
@@ -375,6 +364,7 @@ func findBest(
 	selected []candidate,
 	remaining []candidate,
 	baseCosts map[string]float64,
+	currentCost float64,
 	cfg DTAConfig,
 ) (*candidate, float64, float64) {
 	selectedDefs := collectDefs(selected)
@@ -390,7 +380,17 @@ func findBest(
 
 		// Cost with this candidate added
 		costs := computeCosts(ctx, d, queries, testDefs)
+		// A candidate that cannot be built has no costs; summed, it would look free.
+		if len(costs) < len(baseCosts) {
+			continue
+		}
 		totalCost := sumCosts(costs)
+
+		// Before scoring: the size term would let a tiny index that helps nothing
+		// beat a large one that does.
+		if (currentCost-totalCost)/max64(currentCost, 1) < cfg.MinImprovementPct/100 {
+			continue
+		}
 
 		// Estimate index size
 		sizeMB := estimateIndexSizeMB(ctx, d, cand.def)
