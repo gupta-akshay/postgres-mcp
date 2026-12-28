@@ -29,6 +29,14 @@ func TestAnalyzeHealth_Integration(t *testing.T) {
 	}
 }
 
+// Mocks cannot tell that a query names a column PostgreSQL does not have.
+func TestAnalyzeHealth_IndexQueriesRun_Integration(t *testing.T) {
+	results, err := AnalyzeHealth(context.Background(), integrationDB(t), []string{"index"})
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	assert.NotEqual(t, StatusError, results[0].Status, results[0].Message)
+}
+
 func TestAnalyzeHealth_Subset_Integration(t *testing.T) {
 	d := integrationDB(t)
 	ctx := context.Background()

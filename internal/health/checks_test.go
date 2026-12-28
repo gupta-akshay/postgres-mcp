@@ -533,7 +533,7 @@ func TestRunIndexHealth_Warnings(t *testing.T) {
 }
 
 func TestRunIndexHealth_QueryErrors(t *testing.T) {
-	// When sub-queries fail, the check still returns a result (no panic)
+	// A failed sub-query must not read as a healthy database
 	mock := dbtest.NewMock()
 	mock.AddInternalQuery(nil, errors.New("error1"))
 	mock.AddInternalQuery(nil, errors.New("error2"))
@@ -542,7 +542,8 @@ func TestRunIndexHealth_QueryErrors(t *testing.T) {
 
 	r := runIndexHealth(ctx, mock)
 	assert.Equal(t, CheckIndex, r.Check)
-	assert.Equal(t, StatusOK, r.Status) // no items means OK
+	assert.Equal(t, StatusError, r.Status)
+	assert.Contains(t, r.Message, "error3")
 }
 
 // ─── AnalyzeHealth and runCheck ──────────────────────────────────────────────

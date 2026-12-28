@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/gupta-akshay/postgres-mcp/internal/db"
@@ -52,10 +53,15 @@ const (
 func runIndexHealth(ctx context.Context, d db.Querier) Result {
 	det := indexHealthDetails{}
 
-	det.Invalid, _ = invalidIndexes(ctx, d)
-	det.Duplicate, _ = duplicateIndexes(ctx, d)
-	det.Bloated, _ = bloatedIndexes(ctx, d)
-	det.Unused, _ = unusedIndexes(ctx, d)
+	var errs [4]error
+	det.Invalid, errs[0] = invalidIndexes(ctx, d)
+	det.Duplicate, errs[1] = duplicateIndexes(ctx, d)
+	det.Bloated, errs[2] = bloatedIndexes(ctx, d)
+	det.Unused, errs[3] = unusedIndexes(ctx, d)
+	if err := errors.Join(errs[:]...); err != nil {
+		return Result{Check: CheckIndex, Status: StatusError,
+			Message: fmt.Sprintf("index health queries failed: %v", err), Details: det}
+	}
 
 	problems := len(det.Invalid) + len(det.Duplicate) + len(det.Bloated) + len(det.Unused)
 
@@ -158,8 +164,8 @@ func bloatedIndexes(ctx context.Context, d db.Querier) ([]bloatedIndex, error) {
 	rows, err := d.InternalQuery(ctx, `
 		SELECT
 			schemaname                        AS schema,
-			tablename                         AS table_name,
-			indexname                         AS index_name,
+			relname                           AS table_name,
+			indexrelname                      AS index_name,
 			pg_size_pretty(pg_relation_size(indexrelid)) AS index_size,
 			pg_relation_size(indexrelid)      AS size_bytes
 		FROM pg_stat_user_indexes
